@@ -1,4 +1,4 @@
-﻿// D3D11 URP pass. All colours here are linear, before tonemapping.
+// D3D11 URP pass. All colours here are linear, before tonemapping.
 cbuffer Air : register(b0) {
     float4x4 inverseVP;
     float4x4 sunVP[4];
@@ -14,6 +14,8 @@ cbuffer Air : register(b0) {
 };
 Texture2D<float> sceneZ : register(t0);
 Texture2D<float> shadowZ : register(t1);
+Texture2D<float4> surface : register(t2);
+Texture2D<float> surfaceZ : register(t3);
 SamplerComparisonState compareZ : register(s0);
 
 struct Varyings { float4 pos:SV_Position; float2 uv:TEXCOORD; };
@@ -119,19 +121,7 @@ float shaftVisibility(float3 delta, float seed){
     }
     return visibility/6;
 }
-float4 pixel(Varyings i):SV_Target{
-    float z=sceneZ.Load(int3(i.pos.xy,0));
-    float4 wp=mul(inverseVP,float4(i.uv*float2(2,-2)+float2(-1,1),z,1));
-    float3 w=wp.xyz/wp.w;
-    float3 delta=w-eye.xyz;
-    float dist=length(delta);
-    float3 ray=delta/max(.0001,dist);
-    float3 normal=normalize(cross(ddx(w),ddy(w))+1e-9);
-    if(dot(normal,ray)>0)normal=-normal;
-    if(z<=.0000001) {
-        if(climate.z<.5)return 0;
-        return float4(skyRadiance(ray),1);
-    }
+float4 mistAt(float3 w,float dist,float3 ray,float2 screen){
     float f=0;
     float3 haze=horizon.rgb;
     if(options.x>0){
@@ -150,23 +140,58 @@ float4 pixel(Varyings i):SV_Target{
     if(f>.40 && climate.z>.5)
         haze=lerp(haze,skyRadiance(ray),smoothstep(.40,.997,f));
     if(texel.w>0 && texel.z<=.000245 && f>.02 && f<.97 && sun.w>.25){
-        float v=shaftVisibility(delta,hash(i.pos.xy));
+        float v=shaftVisibility(w-eye.xyz,hash(screen));
         haze*=1-(1-v)*climate.w*.52*(1-smoothstep(.7,.97,f));
     }
-    float shade=shadowAt(w,normal,dist)*(1-f);
-    if(climate.y>.01 && sun.w>0 && dist<80){
-        float2 projected=(w.xz+(85-w.y)*sun.xz/max(.25,sun.y))*.018+eye.w*float2(.009,.0035);
-        float cloudShade=smoothstep(.74-.38*climate.y,.98-.38*climate.y,noise(projected));
-        shade+=.095*cloudShade*sun.w*(1-f)*(1-smoothstep(60,80,dist));
+    return float4(haze*f,f);
+}
+float4 atmosphere(Varyings i,float z,float3 w,float3 ray,float dist){
+    float3 normal=normalize(cross(ddx(w),ddy(w))+1e-9);
+    if(dot(normal,ray)>0)normal=-normal;
+    float4 result=0;
+    if(z>.0000001){
+        float4 mist=mistAt(w,dist,ray,i.pos.xy);
+        float f=mist.a;
+        float shade=shadowAt(w,normal,dist)*(1-f);
+        if(climate.y>.01 && sun.w>0 && dist<80){
+            float2 projected=(w.xz+(85-w.y)*sun.xz/max(.25,sun.y))*.018+eye.w*float2(.009,.0035);
+            float cloudShade=smoothstep(.74-.38*climate.y,.98-.38*climate.y,noise(projected));
+            shade+=.095*cloudShade*sun.w*(1-f)*(1-smoothstep(60,80,dist));
+        }
+        // Premultiplied alpha. Existing HDR light underneath remains intact.
+        float3 indirect=lerp(float3(.055,.079,.135),float3(.06,.084,.135),sun.w);
+        float3 scatter=mist.rgb+shade*indirect;
+        // Wet ground sheen starts at grazing angles, broken by ripples.
+        if(options.y==2 && normal.y>.65 && dist<45 && ray.y<0){
+            float Fresnel=pow(1-saturate(dot(normal,-ray)),4);
+            float ripple=noise(w.xz*float2(7,19)+eye.w*.82);
+            scatter+=horizon.rgb*Fresnel*(.045+.16*ripple)*(1-f)*smoothstep(.65,.94,normal.y);
+        }
+        result=float4(scatter,f+shade);
+    }else if(climate.z>.5){
+        result=float4(skyRadiance(ray),1);
     }
-    // Premultiplied alpha. Existing HDR light underneath remains intact.
-    float3 indirect=lerp(float3(.055,.079,.135),float3(.06,.084,.135),sun.w);
-    float3 scatter=haze*f+shade*indirect;
-    // Wet ground sheen starts at grazing angles, broken by ripples.
-    if(options.y==2 && normal.y>.65 && dist<45 && ray.y<0){
-        float Fresnel=pow(1-saturate(dot(normal,-ray)),4);
-        float ripple=noise(w.xz*float2(7,19)+eye.w*.82);
-        scatter+=horizon.rgb*Fresnel*(.045+.16*ripple)*(1-f)*smoothstep(.65,.94,normal.y);
+    return result;
+}
+float4 pixel(Varyings i):SV_Target{
+    int3 p=int3(i.pos.xy,0);
+    float z=sceneZ.Load(p);
+    float2 clip=i.uv*float2(2,-2)+float2(-1,1);
+    float4 wp=mul(inverseVP,float4(clip,z,1));
+    float3 w=wp.xyz/wp.w;
+    float dist=length(w-eye.xyz);
+    float3 ray=(w-eye.xyz)/max(.0001,dist);
+    float4 base=atmosphere(i,z,w,ray,dist);
+    // Reversed Z on D3D11. An empty or unbound layer reads as zero.
+    float front=surfaceZ.Load(p);
+    if(front>z){
+        float4 layer=surface.Load(p);
+        float4 hit=mul(inverseVP,float4(clip,front,1));
+        float3 pos=hit.xyz/hit.w;
+        float4 fog=mistAt(pos,length(pos-eye.xyz),ray,i.pos.xy);
+        // Colour is already premultiplied. Fog only the layer's contribution.
+        layer.rgb=layer.rgb*(1-fog.a)+fog.rgb*layer.a;
+        return layer+base*(1-layer.a);
     }
-    return float4(scatter,f+shade);
+    return base;
 }

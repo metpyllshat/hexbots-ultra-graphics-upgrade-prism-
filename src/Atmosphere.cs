@@ -11,11 +11,11 @@ namespace HexPrism;
 public partial class Plugin
 {
     [DllImport("BepInEx/HexPrism/PrismSky.dll")]
-    static extern IntPtr PrismEvent();
+    static extern IntPtr PrismEvent201();
     [DllImport("BepInEx/HexPrism/PrismSky.dll")]
     static extern int PrismStatus();
 
-    sealed class AirPass : ScriptableRenderPass
+    sealed partial class AirPass : ScriptableRenderPass
     {
         internal readonly Plugin host;
         readonly object shadowPass;
@@ -25,7 +25,7 @@ public partial class Plugin
         int frames;
         class Inputs
         {
-            public TextureHandle color,depth,atlas;
+            public TextureHandle color,depth,atlas,layer,layerZ;
         }
         public AirPass(Plugin owner,ScriptableRenderer renderer,IntPtr ptr)
         {
@@ -40,12 +40,19 @@ public partial class Plugin
         {
             var r=context.Get<UniversalResourceData>();
             if(!r.cameraDepthTexture.IsValid() || !r.activeColorTexture.IsValid())return;
+            var layer=DrawSurfaces(graph,context,r);
             using var b=graph.AddUnsafePass<Inputs>("Prism atmosphere",out var data);
             data.color=r.activeColorTexture;
             data.depth=r.cameraDepthTexture;
             data.atlas=r.mainShadowsTexture;
             b.UseTexture(data.color,AccessFlags.ReadWrite);
             b.UseTexture(data.depth,AccessFlags.Read);
+            data.layer=layer.color;
+            data.layerZ=layer.depth;
+            if(data.layer.IsValid()){
+                b.UseTexture(data.layer,AccessFlags.Read);
+                b.UseTexture(data.layerZ,AccessFlags.Read);
+            }
             if(data.atlas.IsValid())b.UseTexture(data.atlas,AccessFlags.Read);
             b.AllowPassCulling(false);
             b.SetRenderFunc<Inputs>(Execute);
@@ -79,9 +86,13 @@ public partial class Plugin
             var c=color.GetNativeTexturePtr();
             var z=depth.GetNativeTexturePtr();
             var s=cascades>0?atlas.GetNativeTexturePtr():IntPtr.Zero;
-            var buf=Marshal.AllocCoTaskMem(24+128*4);
+            Texture layer=input.layer.IsValid()?(Texture)input.layer:null;
+            Texture layerZ=input.layerZ.IsValid()?(Texture)input.layerZ:null;
+            var buf=Marshal.AllocCoTaskMem(40+128*4);
             Marshal.WriteIntPtr(buf,0,c); Marshal.WriteIntPtr(buf,8,z);Marshal.WriteIntPtr(buf,16,s);
-            Marshal.Copy(values,0,IntPtr.Add(buf,24),128);
+            Marshal.WriteIntPtr(buf,24,layer?layer.GetNativeTexturePtr():IntPtr.Zero);
+            Marshal.WriteIntPtr(buf,32,layerZ?layerZ.GetNativeTexturePtr():IntPtr.Zero);
+            Marshal.Copy(values,0,IntPtr.Add(buf,40),128);
             ctx.cmd.IssuePluginEventAndData(callback,1,buf);
             if(++frames==2)
                 host.Logger.LogInfo($"PrismSky status {PrismStatus()} | {color.width} x {color.height}, depth {depth.depthStencilFormat}, shadow {atlas?.width}, cascades {cascades} [{values[80]},{values[81]},{values[82]},{values[83]}]");
@@ -99,7 +110,8 @@ public partial class Plugin
         {
             ScriptableRenderer attached=null;
             AirPass pass=null;
-            var callback=PrismEvent();
+            var callback=PrismEvent201();
+            bool layer=mist.Value!=0 && PrepareSurfaces();
             void Enqueue(ScriptableRenderContext ctx, Camera cam)
             {
                 if(cam!=view || !d)return;
@@ -109,12 +121,23 @@ public partial class Plugin
                 {
                     attached=current;
                     pass=new AirPass(this,current,callback);
+                    if(layer)pass.FindTransparentPass(current);
                 }
                 current.EnqueuePass(pass);
             }
+            void End(ScriptableRenderContext ctx,Camera cam)
+            {
+                if(cam==view)pass?.RestoreQueue();
+            }
             RenderPipelineManager.beginCameraRendering+=Enqueue;
-            undo.Add(()=>RenderPipelineManager.beginCameraRendering-=Enqueue);
-            return true;        }
+            RenderPipelineManager.endCameraRendering+=End;
+            undo.Add(()=>{
+                RenderPipelineManager.beginCameraRendering-=Enqueue;
+                RenderPipelineManager.endCameraRendering-=End;
+                pass?.RestoreQueue();
+            });
+            return true;
+        }
         catch(Exception e){Logger.LogWarning(e.Message);return false;}
     }
 }

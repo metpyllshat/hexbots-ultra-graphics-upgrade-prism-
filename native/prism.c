@@ -8,7 +8,7 @@
 #include "bytecode.h"
 
 typedef struct {
-    ID3D11Texture2D *color, *depth, *atlas;
+    ID3D11Texture2D *color, *depth, *atlas, *layer, *layerDepth;
     float uniforms[128];
 } Frame;
 static ID3D11Device *device;
@@ -80,8 +80,13 @@ static int draw(Frame *f){
     rt.Format=readable(td.Format); rt.ViewDimension=D3D11_RTV_DIMENSION_TEXTURE2D;
     ID3D11RenderTargetView *out=NULL;
     if(FAILED(ID3D11Device_CreateRenderTargetView(device,(ID3D11Resource*)f->color,&rt,&out)))return -100-td.Format;
-    ID3D11ShaderResourceView *srv[]={view(f->depth),view(f->atlas)};
-    if(!srv[0]){DROP(out);DROP(srv[1]);return -4;}
+    ID3D11ShaderResourceView *srv[]={view(f->depth),view(f->atlas),view(f->layer),view(f->layerDepth)};
+    if(!srv[0] || (f->layer && (!srv[2] || !srv[3]))){
+        int error=srv[0]?-6:-4;
+        DROP(out);
+        for(int i=0;i<4;i++)DROP(srv[i]);
+        return error;
+    }
     int code=srv[1]?2:1;
     if(!srv[1]) f->uniforms[111]=0;
     D3D11_VIEWPORT viewport={0,0,(float)td.Width,(float)td.Height,0,1};
@@ -95,7 +100,7 @@ static int draw(Frame *f){
     ID3D11DeviceContext_PSSetShader(c,ps,NULL,0);
     ID3D11DeviceContext_PSSetConstantBuffers(c,0,1,&constants);
     ID3D11DeviceContext_PSSetSamplers(c,0,1,&pcf);
-    ID3D11DeviceContext_PSSetShaderResources(c,0,2,srv);
+    ID3D11DeviceContext_PSSetShaderResources(c,0,4,srv);
     ID3D11DeviceContext_Draw(c,3,0);
     ID3D11CommandList *cmd=NULL;
     if(SUCCEEDED(ID3D11DeviceContext_FinishCommandList(c,FALSE,&cmd))){
@@ -104,7 +109,8 @@ static int draw(Frame *f){
         ID3D11DeviceContext_ExecuteCommandList(im,cmd,TRUE);
         DROP(im); DROP(cmd);
     }else code=-5;
-    DROP(srv[0]);DROP(srv[1]);DROP(out);
+    for(int i=0;i<4;i++)DROP(srv[i]);
+    DROP(out);
     return code;
 }
 static void __stdcall render(int event,void *data){
@@ -112,5 +118,5 @@ static void __stdcall render(int event,void *data){
     Frame *f=(Frame*)data;
     if(f){InterlockedExchange(&status,draw(f));CoTaskMemFree(data);}
 }
-__declspec(dllexport) void * __stdcall PrismEvent(void){return (void*)render;}
+__declspec(dllexport) void * __stdcall PrismEvent201(void){return (void*)render;}
 __declspec(dllexport) int __stdcall PrismStatus(void){return (int)status;}

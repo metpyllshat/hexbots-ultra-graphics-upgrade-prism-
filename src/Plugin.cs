@@ -8,7 +8,7 @@ using UnityEngine.Rendering.Universal;
 using UnityEngine.SceneManagement;
 
 namespace HexPrism;
-[BepInPlugin("local.hexbots.prism","Hex Prism","2.0.0")]
+[BepInPlugin("local.hexbots.prism","Hex Prism","2.0.1")]
 [BepInProcess("HexBots.exe")]
 public partial class Plugin : BaseUnityPlugin
 {
